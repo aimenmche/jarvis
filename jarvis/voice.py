@@ -1,10 +1,10 @@
+import base64
 import sounddevice as sd
 import wave
 import numpy as np
 import tempfile
 import os
 import subprocess
-import textwrap
 import time
 import speech_recognition as sr
 
@@ -71,13 +71,14 @@ class VoiceEngine:
 
     def _save(self, audio):
         audio = np.squeeze(audio)
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-        with wave.open(tmp.name, 'wb') as wf:
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        with wave.open(path, 'wb') as wf:
             wf.setnchannels(CHANNELS)
             wf.setsampwidth(2)
             wf.setframerate(RATE)
             wf.writeframes(audio.astype(np.int16).tobytes())
-        return tmp.name
+        return path
 
     def _transcribe(self, path):
         try:
@@ -97,16 +98,30 @@ class VoiceEngine:
                     break
                 except PermissionError:
                     time.sleep(0.1)
+                except OSError:
+                    break
 
     def speak(self, text):
-        escaped = text.replace("'", "''").replace('"', '`"')
-        ps = textwrap.dedent(f"""
-        Add-Type -AssemblyName System.Speech
-        $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-        $s.Speak('{escaped}')
-        """)
-        subprocess.run(['powershell', '-NoProfile', '-Command', ps], shell=True,
-                      capture_output=True)
+        if not isinstance(text, str) or not text.strip():
+            return
+        # Single-quoted PowerShell strings treat everything literally except ' (doubled).
+        # Pass via UTF-16LE base64 (-EncodedCommand) with shell=False so cmd.exe never parses it.
+        escaped = text.replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Speech\n"
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
+            f"$s.Speak('{escaped}')\n"
+        )
+        encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                shell=False,
+                capture_output=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            print("[Voice] TTS timed out.")
 
     def beep(self):
         import winsound
